@@ -1,0 +1,172 @@
+"""
+Discord camera bot
+
+Captures a still image from a connected camera and posts it to a Discord
+channel every 15 minutes between 5:30 AM and 6:30 AM:
+5:30, 5:45, 6:00, 6:15, 6:30.
+
+"""
+
+import asyncio
+import io
+import logging
+import os
+import sys
+import time as time_module
+from datetime import datetime, time, timedelta
+
+import cv2
+import discord
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+CHANNEL_ID = os.getenv("CHANNEL_ID")
+CAMERA_INDEX = int(os.getenv("CAMERA_INDEX", "0"))
+FRAME_WIDTH = int(os.getenv("FRAME_WIDTH", "0"))    # 0 = camera default
+FRAME_HEIGHT = int(os.getenv("FRAME_HEIGHT", "0"))  # 0 = camera default
+
+if not DISCORD_TOKEN or not CHANNEL_ID:
+    sys.exit("ERROR: DISCORD_TOKEN and CHANNEL_ID must be set in your .env file.")
+
+try:
+    CHANNEL_ID = int(CHANNEL_ID)
+except ValueError:
+    sys.exit("ERROR: CHANNEL_ID must be a numeric Discord channel ID.")
+
+# Schedule (local time of the PC)
+START_TIME = time(5, 30)
+END_TIME = time(6, 30)          
+INTERVAL = timedelta(minutes=15)
+
+# Camera warm-up: webcams need a few frames to settle exposure/white balance
+WARMUP_FRAMES = 15
+CAPTURE_RETRIES = 3
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+log = logging.getLogger("camera-bot")
+
+
+def slots_for_day(day: datetime) -> list[datetime]:
+    """All capture times for the calendar day of `day`."""
+    start = datetime.combine(day.date(), START_TIME)
+    end = datetime.combine(day.date(), END_TIME)
+    slots = []
+    t = start
+    while t <= end:
+        slots.append(t)
+        t += INTERVAL
+    return slots
+
+
+def next_slot(now: datetime) -> datetime:
+    """The next scheduled capture time strictly after `now`."""
+    for slot in slots_for_day(now):
+        if slot > now:
+            return slot
+    return slots_for_day(now + timedelta(days=1))[0]
+
+
+# camera setup
+
+def capture_jpeg() -> bytes:
+    """Grab one frame from the camera and return it as JPEG bytes (blocking)."""
+    last_error = None
+    for attempt in range(1, CAPTURE_RETRIES + 1):
+        # CAP_DSHOW is the most reliable backend on Windows and opens quickly
+        cap = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
+        try:
+            if not cap.isOpened():
+                raise RuntimeError(f"Could not open camera index {CAMERA_INDEX}")
+
+            if FRAME_WIDTH and FRAME_HEIGHT:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, FRAME_WIDTH)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, FRAME_HEIGHT)
+
+            # Discard initial frames while auto-exposure settles
+            for _ in range(WARMUP_FRAMES):
+                cap.read()
+                time_module.sleep(0.05)
+
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                raise RuntimeError("Camera returned no frame")
+
+            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 90])
+            if not ok:
+                raise RuntimeError("Failed to encode frame as JPEG")
+            return buf.tobytes()
+        except Exception as exc:
+            last_error = exc
+            log.warning("Capture attempt %d/%d failed: %s", attempt, CAPTURE_RETRIES, exc)
+            time_module.sleep(2)
+        finally:
+            cap.release()
+
+    raise RuntimeError(f"All capture attempts failed: {last_error}")
+
+
+# send msg to discord channel
+
+class CameraBot(discord.Client):
+    def __init__(self) -> None:
+        # No privileged intents needed: the bot only sends messages
+        super().__init__(intents=discord.Intents.default())
+        self._scheduler_task: asyncio.Task | None = None
+
+    async def setup_hook(self) -> None:
+        self._scheduler_task = asyncio.create_task(self.scheduler())
+
+    async def on_ready(self) -> None:
+        log.info("Logged in as %s (id=%s)", self.user, self.user.id)
+
+    async def get_target_channel(self) -> discord.abc.Messageable:
+        channel = self.get_channel(CHANNEL_ID)
+        if channel is None:
+            channel = await self.fetch_channel(CHANNEL_ID)
+        return channel
+
+    async def scheduler(self) -> None:
+        await self.wait_until_ready()
+        while not self.is_closed():
+            target = next_slot(datetime.now())
+            log.info("Next capture scheduled for %s", target.strftime("%Y-%m-%d %I:%M %p"))
+
+            # Sleep in short chunks so the loop stays responsive and tolerates
+            # PC sleep/clock changes
+            while True:
+                remaining = (target - datetime.now()).total_seconds()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(remaining, 30))
+
+            await self.take_and_post(target)
+
+    async def take_and_post(self, scheduled_for: datetime) -> None:
+        try:
+            # Run blocking OpenCV code off the event loop so Discord stays connected
+            jpeg = await asyncio.to_thread(capture_jpeg)
+
+            channel = await self.get_target_channel()
+            filename = f"capture_{scheduled_for.strftime('%Y%m%d_%H%M')}.jpg"
+            await channel.send(
+                content=f"\U0001F4F7 {scheduled_for.strftime('%A, %B %d, %Y - %I:%M %p')}",
+                file=discord.File(io.BytesIO(jpeg), filename=filename),
+            )
+            log.info("Posted %s", filename)
+        except Exception:
+            # Never let one failure kill the scheduler
+            log.exception("Failed to capture/post image")
+
+
+def main() -> None:
+    CameraBot().run(DISCORD_TOKEN, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
