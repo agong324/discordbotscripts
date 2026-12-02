@@ -42,7 +42,7 @@ END_TIME = time(6, 30)
 INTERVAL = timedelta(minutes=15)
 
 # Camera warm-up: webcams need a few frames to settle exposure/white balance
-WARMUP_FRAMES = 15
+WARMUP_FRAMES = 30
 CAPTURE_RETRIES = 3
 
 logging.basicConfig(
